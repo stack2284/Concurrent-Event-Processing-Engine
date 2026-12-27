@@ -36,8 +36,14 @@ var (
 	table     = crc32.MakeTable(crc32.Castagnoli)
 )
 
+type syncFile interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
 type Log struct {
-	f    *os.File
+	f    syncFile
 	mode Mode
 	kick chan struct{}
 	done chan struct{}
@@ -57,6 +63,10 @@ func Open(path string, mode Mode) (*Log, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openLog(f, mode), nil
+}
+
+func openLog(f syncFile, mode Mode) *Log {
 	l := &Log{
 		f:     f,
 		mode:  mode,
@@ -67,7 +77,7 @@ func Open(path string, mode Mode) (*Log, error) {
 	}
 	l.cond = sync.NewCond(&l.mu)
 	go l.run()
-	return l, nil
+	return l
 }
 
 func (l *Log) lock() error {
@@ -86,14 +96,25 @@ func (l *Log) lock() error {
 	return nil
 }
 
-func (l *Log) release() uint64 {
-	t := l.appended
-	l.mu.Unlock()
+func (l *Log) notify() {
 	select {
 	case l.kick <- struct{}{}:
 	default:
 	}
+}
+
+func (l *Log) release() uint64 {
+	t := l.appended
+	l.mu.Unlock()
+	l.notify()
 	return t
+}
+
+func (l *Log) Err() error {
+	l.mu.Lock()
+	err := l.err
+	l.mu.Unlock()
+	return err
 }
 
 func (l *Log) AppendAccepts(evs []event.Event) (uint64, error) {
@@ -141,11 +162,31 @@ func (l *Log) Wait(ticket uint64) error {
 }
 
 func (l *Log) run() {
-	defer close(l.done)
-	for range l.kick {
+	defer func() {
+		cerr := l.f.Close()
 		l.mu.Lock()
+		if cerr != nil && l.err == nil {
+			l.err = cerr
+		}
+		l.cond.Broadcast()
+		l.mu.Unlock()
+		close(l.done)
+	}()
+	for {
+		l.mu.Lock()
+		for len(l.buf) == 0 && !l.closed {
+			l.mu.Unlock()
+			<-l.kick
+			l.mu.Lock()
+		}
 		if len(l.buf) == 0 {
+			l.mu.Unlock()
+			return
+		}
+		if l.err != nil {
+			l.buf = l.buf[:0]
 			end := l.closed
+			l.cond.Broadcast()
 			l.mu.Unlock()
 			if end {
 				return
@@ -164,8 +205,9 @@ func (l *Log) run() {
 
 		l.mu.Lock()
 		l.spare = b[:0]
-		l.synced = target
-		if err != nil && l.err == nil {
+		if err == nil {
+			l.synced = target
+		} else if l.err == nil {
 			l.err = err
 		}
 		end := l.closed && len(l.buf) == 0
@@ -179,41 +221,25 @@ func (l *Log) run() {
 
 func (l *Log) Close() error {
 	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return l.err
-	}
 	l.closed = true
-	l.mu.Unlock()
-	l.kick <- struct{}{}
-	<-l.done
-	l.mu.Lock()
 	l.cond.Broadcast()
 	l.mu.Unlock()
-	err := l.f.Close()
-	if l.err != nil {
-		return l.err
-	}
-	return err
+	l.notify()
+	<-l.done
+	return l.Err()
 }
 
 func (l *Log) Abort() {
 	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return
-	}
 	l.closed = true
 	l.buf = l.buf[:0]
-	l.err = ErrClosed
+	if l.err == nil {
+		l.err = ErrClosed
+	}
 	l.cond.Broadcast()
 	l.mu.Unlock()
-	select {
-	case l.kick <- struct{}{}:
-	default:
-	}
+	l.notify()
 	<-l.done
-	l.f.Close()
 }
 
 func Recover(path string, accept func(event.Event), outcome func(kind byte, id uint64)) error {
