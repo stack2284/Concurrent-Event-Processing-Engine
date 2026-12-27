@@ -1,6 +1,6 @@
-<<<<<<< HEAD
-# Binaries
+# Binaries and build outputs
 bin/
+build/
 
 # Test and coverage artifacts
 *.out
@@ -14,8 +14,3 @@ bin/
 # OS metadata
 .DS_Store
 **/.DS_Store
-=======
-bin/
-*.out
-.DS_Store
->>>>>>> 70e8a417dccd0a34c5882613fffa10c6b2c32af2
