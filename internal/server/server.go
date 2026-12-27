@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"eventengine/internal/dedupe"
 	"eventengine/internal/engine"
 	"eventengine/internal/event"
 )
@@ -19,10 +20,11 @@ type ingestEvent struct {
 }
 
 type ingestResult struct {
-	Accepted   int `json:"accepted"`
-	Duplicates int `json:"duplicates"`
-	Invalid    int `json:"invalid"`
-	Throttled  int `json:"throttled"`
+	Accepted   int    `json:"accepted"`
+	Duplicates int    `json:"duplicates"`
+	Invalid    int    `json:"invalid"`
+	Throttled  int    `json:"throttled"`
+	Error      string `json:"error,omitempty"`
 }
 
 func Handler(e *engine.Engine) http.Handler {
@@ -35,18 +37,25 @@ func Handler(e *engine.Engine) http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		var res ingestResult
-		for _, b := range batch {
-			switch err := e.TryIngest(event.Event{ID: b.ID, From: b.From, To: b.To, Amount: b.Amount}); {
-			case err == nil:
-				res.Accepted++
-			case errors.Is(err, engine.ErrDuplicate):
-				res.Duplicates++
-			case errors.Is(err, engine.ErrBackpressure):
-				res.Throttled++
-			default:
-				res.Invalid++
+		evs := make([]event.Event, len(batch))
+		for i, b := range batch {
+			evs[i] = event.Event{ID: b.ID, From: b.From, To: b.To, Amount: b.Amount}
+		}
+		br, err := e.TryIngestBatch(evs)
+		res := ingestResult{
+			Accepted:   br.Accepted,
+			Duplicates: br.Duplicates,
+			Invalid:    br.Invalid,
+			Throttled:  br.Throttled,
+		}
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, dedupe.ErrFull) {
+				status = http.StatusServiceUnavailable
 			}
+			res.Error = err.Error()
+			writeJSON(w, status, res)
+			return
 		}
 		status := http.StatusAccepted
 		if res.Throttled > 0 {

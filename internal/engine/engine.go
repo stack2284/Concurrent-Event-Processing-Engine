@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"eventengine/internal/dedupe"
@@ -95,6 +96,7 @@ type Engine struct {
 	post  uint64
 
 	wal      *wal.Log
+	walErr   atomic.Pointer[error]
 	stopOnce sync.Once
 	recovery Recovery
 
@@ -161,12 +163,35 @@ func (e *Engine) TryIngest(ev event.Event) error {
 	return err
 }
 
+type BatchResult struct {
+	Accepted   int
+	Duplicates int
+	Invalid    int
+	Throttled  int
+}
+
+func (e *Engine) recordWALErr(err error) {
+	if err != nil {
+		e.walErr.CompareAndSwap(nil, &err)
+	}
+}
+
+func (e *Engine) WALError() error {
+	if p := e.walErr.Load(); p != nil {
+		return *p
+	}
+	if e.wal != nil {
+		return e.wal.Err()
+	}
+	return nil
+}
+
 func (e *Engine) IngestBatch(evs []event.Event) (int, error) {
 	accepted := 0
 	for len(evs) > 0 {
 		n := min(len(evs), batchSize)
-		k, err := e.admit(evs[:n], true)
-		accepted += k
+		res, err := e.admit(evs[:n], true)
+		accepted += res.Accepted
 		if err != nil && err != ErrInvalid && err != ErrDuplicate {
 			return accepted, err
 		}
@@ -175,63 +200,103 @@ func (e *Engine) IngestBatch(evs []event.Event) (int, error) {
 	return accepted, nil
 }
 
-func (e *Engine) admit(evs []event.Event, block bool) (int, error) {
+func (e *Engine) TryIngestBatch(evs []event.Event) (BatchResult, error) {
+	var total BatchResult
+	for len(evs) > 0 {
+		n := min(len(evs), batchSize)
+		res, err := e.admit(evs[:n], false)
+		total.Accepted += res.Accepted
+		total.Duplicates += res.Duplicates
+		total.Invalid += res.Invalid
+		total.Throttled += res.Throttled
+		if err != nil && err != ErrInvalid && err != ErrDuplicate && err != ErrBackpressure {
+			return total, err
+		}
+		evs = evs[n:]
+	}
+	return total, nil
+}
+
+func (e *Engine) admit(evs []event.Event, block bool) (BatchResult, error) {
+	var res BatchResult
+	if len(evs) == 0 {
+		return res, nil
+	}
 	var acc [batchSize]event.Event
-	n := 0
+	n, nd := 0, 0
 	var first error
 	now := e.now()
+	st := e.reg.Stripe(hash.Mix(evs[0].ID))
+	b := e.dd.Begin()
 	for i := range evs {
 		ev := evs[i]
-		st := e.reg.Stripe(ev.ID)
 		if ev.ID > dedupe.MaxID || ev.Amount <= 0 || ev.From == ev.To ||
 			int(ev.From) >= e.cfg.Accounts || int(ev.To) >= e.cfg.Accounts {
 			st.Invalid.Add(1)
+			res.Invalid++
 			first = firstErr(first, ErrInvalid)
 			continue
 		}
-		ok, err := e.dd.Add(ev.ID)
+		ok, err := b.Add(ev.ID)
 		if err != nil {
+			b.End()
 			e.release(acc[:n])
-			return 0, err
+			return res, err
 		}
 		if !ok {
-			st.Duplicates.Add(1)
+			nd++
 			first = firstErr(first, ErrDuplicate)
 			continue
 		}
 		ev.Born, ev.Enq, ev.Attempt = now, now, 0
-		st.Accepted.Add(1)
 		acc[n] = ev
 		n++
 	}
-	if n == 0 {
-		return 0, first
-	}
-	if e.wal != nil {
+	b.End()
+	if n > 0 && e.wal != nil {
 		tk, err := e.wal.AppendAccepts(acc[:n])
 		if err == nil && e.cfg.WALMode == wal.Ack {
 			err = e.wal.Wait(tk)
 		}
 		if err != nil {
+			e.recordWALErr(err)
 			e.release(acc[:n])
-			return 0, err
+			return res, err
 		}
 	}
+	if nd > 0 {
+		st.Duplicates.Add(uint64(nd))
+		res.Duplicates = nd
+	}
+	if n == 0 {
+		return res, first
+	}
+	st.Accepted.Add(uint64(n))
 	if block {
 		for i := 0; i < n; i++ {
 			e.qs[e.part(acc[i].From)].Push(acc[i])
 		}
-		return n, first
+		res.Accepted = n
+		return res, first
 	}
+	var voided [batchSize]event.Event
+	nv := 0
 	for i := 0; i < n; i++ {
-		if !e.qs[e.part(acc[i].From)].TryPush(acc[i]) {
-			for _, ev := range acc[i:n] {
-				e.void(ev)
-			}
-			return i, ErrBackpressure
+		if e.qs[e.part(acc[i].From)].TryPush(acc[i]) {
+			res.Accepted++
+		} else {
+			voided[nv] = acc[i]
+			nv++
 		}
 	}
-	return n, first
+	if nv > 0 {
+		res.Throttled = nv
+		if err := e.void(st, voided[:nv]); err != nil {
+			return res, err
+		}
+		return res, ErrBackpressure
+	}
+	return res, first
 }
 
 func firstErr(cur, err error) error {
@@ -242,20 +307,39 @@ func firstErr(cur, err error) error {
 }
 
 func (e *Engine) release(evs []event.Event) {
-	for i := range evs {
-		e.dd.Remove(evs[i].ID)
-		e.reg.Stripe(evs[i].ID).Accepted.Add(^uint64(0))
+	if len(evs) == 0 {
+		return
 	}
+	var ids [batchSize]uint64
+	for i := range evs {
+		ids[i] = evs[i].ID
+	}
+	e.dd.RemoveBatch(ids[:len(evs)])
 }
 
-func (e *Engine) void(ev event.Event) {
-	st := e.reg.Stripe(ev.ID)
-	if e.wal != nil {
-		e.wal.AppendOutcomes(wal.KindVoid, []uint64{ev.ID})
+func (e *Engine) void(st *metrics.IngestStripe, evs []event.Event) error {
+	if len(evs) == 0 {
+		return nil
 	}
-	e.dd.Remove(ev.ID)
-	st.Accepted.Add(^uint64(0))
-	st.Backpressure.Add(1)
+	var ids [batchSize]uint64
+	for i := range evs {
+		ids[i] = evs[i].ID
+	}
+	var err error
+	if e.wal != nil {
+		var tk uint64
+		tk, err = e.wal.AppendOutcomes(wal.KindVoid, ids[:len(evs)])
+		if err == nil && e.cfg.WALMode == wal.Ack {
+			err = e.wal.Wait(tk)
+		}
+		if err != nil {
+			e.recordWALErr(err)
+		}
+	}
+	e.dd.RemoveBatch(ids[:len(evs)])
+	st.Accepted.Add(^uint64(len(evs) - 1))
+	st.Backpressure.Add(uint64(len(evs)))
+	return err
 }
 
 func (e *Engine) recover() error {
@@ -358,14 +442,16 @@ func (e *Engine) work(id int, q *ring.Queue) {
 			}
 		}
 		if done > 0 {
+			if e.wal != nil {
+				if _, err := e.wal.AppendOutcomes(wal.KindCommit, ids[:done]); err != nil {
+					e.recordWALErr(err)
+				}
+			}
 			t := e.now()
 			for _, b := range born[:done] {
 				w.Lat.Observe(t - b)
 			}
 			w.Committed.Add(uint64(done))
-			if e.wal != nil {
-				e.wal.AppendOutcomes(wal.KindCommit, ids[:done])
-			}
 		}
 	}
 }
@@ -385,7 +471,9 @@ func (e *Engine) process(wid int, w *metrics.Worker, r *rng, ev *event.Event) bo
 	if !e.led.Debit(ev.From, ev.Amount) {
 		t := e.now()
 		if e.wal != nil {
-			e.wal.AppendOutcomes(wal.KindReject, []uint64{ev.ID})
+			if _, err := e.wal.AppendOutcomes(wal.KindReject, []uint64{ev.ID}); err != nil {
+				e.recordWALErr(err)
+			}
 		}
 		w.Rejected.Add(1)
 		w.Lat.Observe(t - ev.Born)
@@ -423,7 +511,9 @@ func (e *Engine) fail(wid int, w *metrics.Worker, r *rng, ev event.Event, sample
 		e.dlq = append(e.dlq, ev)
 		e.dlqMu.Unlock()
 		if e.wal != nil {
-			e.wal.AppendOutcomes(wal.KindDead, []uint64{ev.ID})
+			if _, err := e.wal.AppendOutcomes(wal.KindDead, []uint64{ev.ID}); err != nil {
+				e.recordWALErr(err)
+			}
 		}
 		w.Lat.Observe(t - ev.Born)
 		w.DeadLettered.Add(1)
@@ -459,13 +549,16 @@ func (e *Engine) span(ev event.Event, st trace.Stage, wid int, start, dur int64)
 
 func (e *Engine) Drain(ctx context.Context) error {
 	for e.reg.Pending() != 0 {
+		if err := e.WALError(); err != nil {
+			return err
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(200 * time.Microsecond):
 		}
 	}
-	return nil
+	return e.WALError()
 }
 
 func (e *Engine) Stop() {
@@ -476,7 +569,9 @@ func (e *Engine) Stop() {
 		}
 		e.wg.Wait()
 		if e.wal != nil {
-			e.wal.Close()
+			if err := e.wal.Close(); err != nil {
+				e.recordWALErr(err)
+			}
 		}
 	})
 }
