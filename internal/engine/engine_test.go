@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
+	"eventengine/internal/dedupe"
 	"eventengine/internal/event"
 )
 
@@ -163,4 +165,37 @@ func TestValidationAndBackpressure(t *testing.T) {
 	if e.Ingest(event.Event{ID: 4, From: 0, To: 1, Amount: 1}) != ErrDuplicate {
 		t.Fatal("duplicate not detected")
 	}
+}
+
+func TestRollbackDoesNotCountWithinBatchDuplicatesOnDedupeFull(t *testing.T) {
+	e, err := New(Config{Accounts: 4, InitialBalance: 1000, Workers: 1, QueueSize: 64, DedupeCapacity: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Stop()
+
+	// DedupeCapacity 8 allocates 16 slots; fill 15 so 1 slot remains.
+	for id := uint64(1); id <= 15; id++ {
+		if err := e.Ingest(event.Event{ID: id, From: 0, To: 1, Amount: 1}); err != nil {
+			t.Fatalf("seed ingest %d failed: %v", id, err)
+		}
+	}
+
+	ev16 := event.Event{ID: 16, From: 0, To: 1, Amount: 1}
+	ev17 := event.Event{ID: 17, From: 0, To: 1, Amount: 1}
+	res, err := e.TryIngestBatch([]event.Event{ev16, ev16, ev17})
+	if !errors.Is(err, dedupe.ErrFull) {
+		t.Fatalf("TryIngestBatch err=%v want %v", err, dedupe.ErrFull)
+	}
+	if res.Accepted != 0 || res.Duplicates != 0 {
+		t.Fatalf("unexpected rolled-back BatchResult %+v", res)
+	}
+	s := e.Snapshot()
+	if s.Duplicates != 0 || s.Accepted != 15 {
+		t.Fatalf("unexpected snapshot after rollback: duplicates=%d accepted=%d want 0, 15", s.Duplicates, s.Accepted)
+	}
+	if err := e.Ingest(ev16); err != nil {
+		t.Fatalf("rolled-back event 16 should still be ingestible: %v", err)
+	}
+	drain(t, e)
 }

@@ -1,7 +1,7 @@
-.PHONY: build test race bench suite
+.PHONY: build test race vet bench suite clean
 
 build:
-	go build -o bin/engine ./cmd/engine
+	go build -o build/engine ./cmd/engine
 
 test:
 	go test ./...
@@ -9,8 +9,14 @@ test:
 race:
 	go test -race ./...
 
+vet:
+	go vet ./...
+
 bench: build
-	./bin/engine bench
+	./build/engine bench
 
 suite: build
-	./bin/engine suite
+	./build/engine suite
+
+clean:
+	rm -rf build bin

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"eventengine/internal/engine"
+	"eventengine/internal/wal"
 )
 
 func newServer(t *testing.T, cfg engine.Config) (*httptest.Server, *engine.Engine) {
@@ -19,7 +21,9 @@ func newServer(t *testing.T, cfg engine.Config) (*httptest.Server, *engine.Engin
 		cfg.InitialBalance = 1000
 	}
 	cfg.Workers = 1
-	cfg.DedupeCapacity = 1024
+	if cfg.DedupeCapacity == 0 {
+		cfg.DedupeCapacity = 1024
+	}
 	e, err := engine.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -188,4 +192,43 @@ func TestTracesAndHealth(t *testing.T) {
 	if code, _ := get(t, srv.URL+"/healthz"); code != http.StatusOK {
 		t.Fatalf("healthz %d", code)
 	}
+}
+
+func TestIngestUnexpectedErrors(t *testing.T) {
+	t.Run("dedupe full returns 503", func(t *testing.T) {
+		srv, _ := newServer(t, engine.Config{
+			Accounts: 10, InitialBalance: 1000, DedupeCapacity: 8,
+		})
+		var sb strings.Builder
+		sb.WriteString("[")
+		for i := 1; i <= 32; i++ {
+			if i > 1 {
+				sb.WriteString(",")
+			}
+			sb.WriteString(`{"id":` + itoa(i) + `,"from":0,"to":1,"amount":1}`)
+		}
+		sb.WriteString("]")
+		resp, res := post(t, srv.URL+"/ingest", sb.String())
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status %d want 503 (res=%+v)", resp.StatusCode, res)
+		}
+		if res.Invalid != 0 || res.Error == "" {
+			t.Fatalf("expected error without invalid count, got %+v", res)
+		}
+	})
+
+	t.Run("wal failure returns 500", func(t *testing.T) {
+		srv, e := newServer(t, engine.Config{
+			Accounts: 10, InitialBalance: 1000,
+			WALPath: filepath.Join(t.TempDir(), "wal"), WALMode: wal.Ack,
+		})
+		e.Crash()
+		resp, res := post(t, srv.URL+"/ingest", `[{"id":1,"from":0,"to":1,"amount":5}]`)
+		if resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("status %d want 500 (res=%+v)", resp.StatusCode, res)
+		}
+		if res.Invalid != 0 || res.Error == "" {
+			t.Fatalf("expected error without invalid count, got %+v", res)
+		}
+	})
 }

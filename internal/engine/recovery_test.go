@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -190,5 +192,120 @@ func TestBackpressureVoidsLoggedEvents(t *testing.T) {
 	defer r.Stop()
 	if got := r.Recovery().Requeued; got != len(accepted) {
 		t.Fatalf("requeued %d want %d accepted", got, len(accepted))
+	}
+}
+
+func TestAckModeVoidSurvivesCrash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	cfg := walConfig(path, 4096, 4, wal.Ack)
+	cfg.Workers = 1
+	cfg.QueueSize = 2
+	cfg.FaultRate = 1
+	cfg.MaxAttempts = 1000
+	cfg.BaseBackoff = time.Hour
+
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var accepted, throttled int
+	nextID := uint64(1)
+	for round := 0; round < 16 && throttled == 0; round++ {
+		batch := make([]event.Event, batchSize)
+		for i := range batch {
+			batch[i] = event.Event{ID: nextID, From: 0, To: 1, Amount: 1}
+			nextID++
+		}
+		res, err := e.TryIngestBatch(batch)
+		if err != nil {
+			t.Fatalf("TryIngestBatch error: %v", err)
+		}
+		accepted += res.Accepted
+		throttled += res.Throttled
+	}
+	e.Crash()
+	e.Stop()
+	if throttled == 0 {
+		t.Fatal("expected backpressure throttling on QueueSize=2 with batchSize=64")
+	}
+
+	cfg.FaultRate = 0
+	cfg.BaseBackoff = time.Millisecond
+	r, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop()
+	rec := r.Recovery()
+	got := rec.Committed + rec.Rejected + rec.Dead + rec.Requeued
+	if got != accepted {
+		t.Fatalf("recovered %d events (%+v), want %d accepted (throttled=%d must not resurrect)",
+			got, rec, accepted, throttled)
+	}
+}
+
+func TestWALFailureSurfaced(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	cfg := walConfig(path, 128, 4, wal.Ack)
+	cfg.Workers = 1
+	cfg.MaxAttempts = 2
+	cfg.FaultRate = 1
+	cfg.BaseBackoff = 30 * time.Millisecond
+
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Stop()
+
+	if err := e.Ingest(event.Event{ID: 1, From: 0, To: 1, Amount: 1}); err != nil {
+		t.Fatalf("initial ingest failed: %v", err)
+	}
+	e.Crash()
+
+	if err := e.Ingest(event.Event{ID: 2, From: 0, To: 1, Amount: 1}); !errors.Is(err, wal.ErrClosed) {
+		t.Fatalf("ingest after WAL failure got %v want %v", err, wal.ErrClosed)
+	}
+	if err := e.WALError(); !errors.Is(err, wal.ErrClosed) {
+		t.Fatalf("WALError got %v want %v", err, wal.ErrClosed)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := e.Drain(ctx); !errors.Is(err, wal.ErrClosed) {
+		t.Fatalf("Drain after WAL failure got %v want %v", err, wal.ErrClosed)
+	}
+}
+
+func TestRollbackDoesNotCountWithinBatchDuplicatesOnWALFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	cfg := walConfig(path, 128, 4, wal.Ack)
+	cfg.Workers = 1
+
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Stop()
+
+	if err := e.Ingest(event.Event{ID: 1, From: 0, To: 1, Amount: 1}); err != nil {
+		t.Fatalf("initial ingest failed: %v", err)
+	}
+	e.Crash()
+
+	ev2 := event.Event{ID: 2, From: 0, To: 1, Amount: 1}
+	res, err := e.TryIngestBatch([]event.Event{ev2, ev2})
+	if !errors.Is(err, wal.ErrClosed) {
+		t.Fatalf("TryIngestBatch err=%v want %v", err, wal.ErrClosed)
+	}
+	if res.Accepted != 0 || res.Duplicates != 0 {
+		t.Fatalf("unexpected rolled-back BatchResult %+v", res)
+	}
+	s := e.Snapshot()
+	if s.Duplicates != 0 || s.Accepted != 1 {
+		t.Fatalf("unexpected snapshot after WAL rollback: duplicates=%d accepted=%d want 0, 1", s.Duplicates, s.Accepted)
+	}
+	if e.dd.Has(ev2.ID) {
+		t.Fatal("rolled-back event 2 still present in dedupe set")
 	}
 }
