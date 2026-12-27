@@ -215,6 +215,11 @@ func Run(s Scenario) (Result, error) {
 		ok = ok && rec.Requeued == 0
 	}
 
+	var heapDelta uint64
+	if m1.HeapAlloc > m0.HeapAlloc {
+		heapDelta = m1.HeapAlloc - m0.HeapAlloc
+	}
+
 	return Result{
 		Scenario:     s,
 		Offered:      len(all),
@@ -230,7 +235,7 @@ func Run(s Scenario) (Result, error) {
 		P99:          snap.Latency.P99,
 		P999:         snap.Latency.P999,
 		AllocsPerEv:  float64(m1.Mallocs-m0.Mallocs) / float64(len(all)),
-		HeapMB:       float64(m1.HeapAlloc-m0.HeapAlloc) / (1 << 20),
+		HeapMB:       float64(heapDelta) / (1 << 20),
 		Consistent:   ok,
 		Mismatches:   mismatches,
 		Recovery:     recovery,

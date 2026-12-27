@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/pprof"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -165,21 +166,41 @@ func runServe(args []string) {
 		log.Printf("recovered %d records in %v: %d committed, %d rejected, %d dead, %d requeued",
 			r.Records, r.Elapsed.Round(time.Millisecond), r.Committed, r.Rejected, r.Dead, r.Requeued)
 	}
-	srv := &http.Server{Addr: *addr, Handler: server.Handler(e)}
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           server.Handler(e),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+
+	shutdownDone := make(chan struct{})
 	go func() {
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt)
+		defer close(shutdownDone)
 		<-sig
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		srv.Shutdown(ctx)
-		e.Drain(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("http shutdown: %v", err)
+		}
+		if err := e.Drain(ctx); err != nil {
+			log.Printf("engine drain: %v", err)
+		}
 		e.Stop()
+		if err := e.WALError(); err != nil {
+			log.Printf("wal error: %v", err)
+		}
 	}()
 	log.Printf("listening on %s", *addr)
-	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		e.Stop()
 		log.Fatal(err)
 	}
+	<-shutdownDone
 }
 
 func recoveryCell(r bench.Result) string {
